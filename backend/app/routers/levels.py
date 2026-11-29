@@ -693,6 +693,23 @@ def team_score(p: Principal = Depends(get_principal)):
             {"t": team_id, "e": event_id},
         ).scalar_one()
     by_level: dict[int, dict] = {}
+    # Fetch stage ids with a queued or running release_feedback job, in the same session
+    queued_running_release_feedback: set[str] = set()
+    rows_feedback = (
+        s.execute(
+            text(
+                "SELECT DISTINCT j.payload->>'stage_id' FROM app.jobs j "
+                "WHERE j.kind = 'release_feedback' AND j.status IN ('queued', 'running')"
+            ),
+        )
+        .mappings()
+        .all()
+    )
+    for r in rows_feedback:
+        vid = r["stage_id"]
+        if vid is not None:
+            queued_running_release_feedback.add(vid)
+
     for stage in stages:
         level_no = int(stage["ordinal"])
         evaluation = evaluations.get(stage["id"], {})
@@ -703,6 +720,13 @@ def team_score(p: Principal = Depends(get_principal)):
             evaluation_status = "not_submitted"
             if submission_count:
                 evaluation_status = "evaluating" if evaluation.get("evaluating") else "complete"
+        # points_state: "ready" if published, "calculating" if NOT published AND (stage evaluating OR release_feedback job queued/running), "not_released" otherwise
+        if published:
+            points_state = "ready"
+        elif stage["status"] == "evaluating" or stage["id"] in queued_running_release_feedback:
+            points_state = "calculating"
+        else:
+            points_state = "not_released"
         by_level[level_no] = {
             "level_no": level_no,
             "name": stage["name"],
@@ -712,15 +736,21 @@ def team_score(p: Principal = Depends(get_principal)):
             "score": 0.0,
             "max_points": _configured_max_points(stage["config"]),
             "evaluation_status": evaluation_status,
+            "points_state": points_state,
         }
     for r in rows:
         lvl = by_level[int(r["level_no"])]
         points = float(r["points"])
         lvl["components"][r["component"]] = points
         lvl["total"] += points
+    any_calculating = any(lvl["points_state"] == "calculating" for lvl in by_level.values())
     for lvl in by_level.values():
         lvl["points"] = lvl["total"]
         lvl["score"] = sum(points for component, points in lvl["components"].items() if component != "ctf_bonus")
+        if lvl["points_state"] == "calculating":
+            lvl["total"] = None
+            lvl["points"] = None
+            lvl["score"] = None
     released = (
         member["event_status"] in ("closed", "finalized")
         and bool(stages)
@@ -731,10 +761,11 @@ def team_score(p: Principal = Depends(get_principal)):
     return {
         "team_id": team_id,
         "levels": list(by_level.values()),
-        "total": float(total),
-        "points": float(total),
+        "total": None if any_calculating else float(total),
+        "points": None if any_calculating else float(total),
         "released": released,
         "released_total": float(total) if released else None,
+        "points_state": "calculating" if any_calculating else "ready",
     }
 
 
