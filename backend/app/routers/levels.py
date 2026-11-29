@@ -690,6 +690,17 @@ def team_score(p: Principal = Depends(get_principal)):
             ),
             {"t": team_id, "e": event_id},
         ).scalar_one()
+        calculating_stages = {
+            r[0]
+            for r in s.execute(
+                text(
+                    "SELECT DISTINCT s.stage_id FROM app.submissions s "
+                    "JOIN app.jobs j ON j.payload ->> 'submission_id' = s.id::text "
+                    "WHERE s.team_id = CAST(:t AS uuid) AND j.status IN ('queued', 'running')"
+                ),
+                {"t": team_id},
+            )
+        }
     by_level: dict[int, dict] = {}
     for stage in stages:
         level_no = int(stage["ordinal"])
@@ -717,11 +728,23 @@ def team_score(p: Principal = Depends(get_principal)):
         lvl["points"] = lvl["total"]
         lvl["score"] = sum(points for component, points in lvl["components"].items() if component != "ctf_bonus")
     released = member["event_status"] in ("closed", "finalized")
+    # Owner decision (T-01): while a level is still being evaluated, its points are
+    # shown as "calculating" while an evaluation job is queued or running.
+    calculating_levels = {int(stage["ordinal"]) for stage in stages if stage["id"] in calculating_stages}
+    calculating = bool(calculating_levels)
+    for lvl in by_level.values():
+        if lvl["level_no"] in calculating_levels:
+            lvl["points_state"] = "calculating"
+            lvl["total"] = lvl["points"] = lvl["score"] = None
+            lvl["components"] = {}
+        else:
+            lvl["points_state"] = "ready"
     return {
         "team_id": team_id,
         "levels": list(by_level.values()),
-        "total": float(total),
-        "points": float(total),
+        "total": None if calculating else float(total),
+        "points": None if calculating else float(total),
+        "points_state": "calculating" if calculating else "ready",
         "released": released,
         "released_total": float(total) if released else None,
     }

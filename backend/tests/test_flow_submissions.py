@@ -446,3 +446,29 @@ def test_negative_flag_rejections(client):
     )
     assert r5.status_code == 422
     assert r5.json()["error"]["code"] == "SUBMISSION_INVALID"
+
+
+def test_team_score_shows_calculating_while_level_is_evaluating(client):
+    """Owner decision: points read as 'calculating' while evaluation is running."""
+    go_live(client)
+    pc = flow_client(client, TEAM1[0])
+    lock_repo(pc).raise_for_status()
+    enter_workspace(pc, 1).raise_for_status()
+    submit_empty(pc, 1).raise_for_status()
+
+    pending = pc.get("/v1/team/score").json()
+    level_one = next(level for level in pending["levels"] if level["level_no"] == 1)
+    assert level_one["evaluation_status"] == "evaluating"
+    assert level_one["points_state"] == "calculating"
+    assert level_one["points"] is None
+    assert level_one["total"] is None
+    assert level_one["score"] is None
+    assert pending["points_state"] == "calculating"
+    assert pending["points"] is None
+    assert pending["total"] is None
+
+    worker_drain()
+    done = pc.get("/v1/team/score").json()
+    assert done["points_state"] == "ready"
+    assert done["points"] is not None
+    assert next(level for level in done["levels"] if level["level_no"] == 1)["points_state"] == "ready"
