@@ -455,7 +455,7 @@ def test_stage_lifecycle_controls_persist_state_transitions_and_extensions(clien
 
 
 def test_evaluate_moves_an_ended_stage_to_evaluating_and_audits(client):
-    organizer = _staff(client)
+    organizer = _staff(client, step_up=True)
     event_id = _create_event(organizer)
     stage_id = _create_stage(organizer, event_id)
     for action in ("seal", "arm", "start", "end"):
@@ -476,7 +476,7 @@ def test_evaluate_moves_an_ended_stage_to_evaluating_and_audits(client):
 
 
 def test_release_from_ended_enqueues_feedback_and_public_leaderboard_jobs(client):
-    organizer = _staff(client)
+    organizer = _staff(client, step_up=True)
     event_id = _create_event(organizer)
     stage_id = _create_stage(organizer, event_id)
     for action in ("seal", "arm", "start", "end"):
@@ -493,26 +493,37 @@ def test_release_from_ended_enqueues_feedback_and_public_leaderboard_jobs(client
             text("SELECT status FROM app.stages WHERE id = CAST(:stage AS uuid)"), {"stage": stage_id}
         ).scalar_one()
         jobs = (
-            session.execute(text("SELECT kind, payload, status FROM app.jobs ORDER BY created_at, id")).mappings().all()
+            session.execute(
+                text(
+                    "SELECT kind, payload, status FROM app.jobs WHERE payload ->> 'stage_id' = :stage ORDER BY created_at, id"
+                ),
+                {"stage": stage_id},
+            )
+            .mappings()
+            .all()
         )
     assert status == "released"
     jobs_by_kind = {job["kind"]: job for job in jobs}
-    assert set(jobs_by_kind) == {"release_feedback", "refresh_leaderboard"}
+    assert set(jobs_by_kind) == {"release_feedback"}
     assert {job["status"] for job in jobs} == {"queued"}
-    assert jobs_by_kind["release_feedback"]["payload"] == {"stage_id": stage_id}
-    assert jobs_by_kind["refresh_leaderboard"]["payload"] == {"stage_id": stage_id, "visibility": "public"}
+    assert jobs_by_kind["release_feedback"]["payload"] == {"stage_id": stage_id, "publish": True}
     assert _audit_count("stage.release", stage_id) == 1
 
+    # Repeated release while publication is queued is idempotent.
     response = organizer.post(f"/v1/admin/stages/{stage_id}/release", json={"action": "release"})
-    assert response.status_code == 422, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["release_pending"] is True
     with app_session() as session:
-        job_count = session.execute(text("SELECT count(*) FROM app.jobs")).scalar_one()
-    assert int(job_count) == 2
-    assert _audit_count("stage.release", stage_id) == 1
+        job_count = session.execute(
+            text("SELECT count(*) FROM app.jobs WHERE kind = 'release_feedback' AND payload ->> 'stage_id' = :stage"),
+            {"stage": stage_id},
+        ).scalar_one()
+    assert int(job_count) == 1
+    assert _audit_count("stage.release", stage_id) == 2
 
 
 def test_release_rejects_unended_stage_without_jobs_or_audit(client):
-    organizer = _staff(client)
+    organizer = _staff(client, step_up=True)
     event_id = _create_event(organizer)
     stage_id = _create_stage(organizer, event_id)
 
@@ -563,6 +574,59 @@ def test_team_creation_enforces_event_cap_and_audits_only_created_teams(client):
     assert {row["name"] for row in teams} == {"Cap Team One", "Cap Team Two"}
     assert {row["join_code"] for row in teams} == {body["join_code"] for body in created}
     assert all(_audit_count("team.created", body["team_id"]) == 1 for body in created)
+
+
+def test_organizer_participant_listing_supports_search_team_filter_and_pagination(client):
+    admin = _staff(client, "admin@example.com", step_up=True)
+    event_id = _create_event(admin, max_participants=8)
+    teams = [
+        admin.post(f"/v1/admin/events/{event_id}/teams", json={"name": name}).json()["team_id"]
+        for name in ("Filter Team A", "Filter Team B")
+    ]
+    for index, team_id in enumerate(teams):
+        response = admin.post(
+            f"/v1/admin/events/{event_id}/participants",
+            json={
+                "email": f"filter-{index}@example.com",
+                "name": f"Filter Person {index}",
+                "team_id": team_id,
+            },
+        )
+        assert response.status_code == 201, response.text
+
+    organizer = _staff(client)
+    base = organizer.get(f"/v1/admin/events/{event_id}/participants?limit=1&offset=0")
+    assert base.status_code == 200, base.text
+    assert base.json()["total"] == 2
+    assert len(base.json()["participants"]) == 1
+    assert base.json()["limit"] == 1 and base.json()["offset"] == 0
+
+    default_page = organizer.get(f"/v1/admin/events/{event_id}/participants")
+    assert default_page.status_code == 200, default_page.text
+    assert default_page.json()["total"] == 2
+    assert len(default_page.json()["participants"]) == 2
+    assert default_page.json()["limit"] == 500
+
+    filtered = organizer.get(f"/v1/admin/events/{event_id}/participants?search=Person%201&team_id={teams[1]}")
+    assert filtered.status_code == 200, filtered.text
+    assert filtered.json()["total"] == 1
+    assert filtered.json()["participants"][0]["email"] == "filter-1@example.com"
+
+    invalid_team = organizer.get(f"/v1/admin/events/{event_id}/participants?team_id=not-a-uuid")
+    assert invalid_team.status_code == 422, invalid_team.text
+    assert invalid_team.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    blank_search = organizer.get(f"/v1/admin/events/{event_id}/participants?search=%20%20")
+    assert blank_search.status_code == 422, blank_search.text
+    assert blank_search.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    wildcard_search = organizer.get(f"/v1/admin/events/{event_id}/participants?search=%25")
+    assert wildcard_search.status_code == 200, wildcard_search.text
+    assert wildcard_search.json()["total"] == 0
+
+    nul_search = organizer.get(f"/v1/admin/events/{event_id}/participants?search=%00")
+    assert nul_search.status_code == 422, nul_search.text
+    assert nul_search.json()["error"]["code"] == "VALIDATION_ERROR"
 
 
 def test_admin_managed_participant_registration_replaces_invites(client):
@@ -793,12 +857,13 @@ def test_live_ops_reports_persisted_counts_stage_order_and_real_health(client):
             {"id": str(uuid7()), "submission": submission_id},
         )
         enqueue(session, "coverage_probe", {"event_id": str(context["event_id"])})
+        dead_job_id = str(uuid7())
         session.execute(
             text(
                 "INSERT INTO app.jobs (id, kind, payload, status, max_attempts, last_error) "
                 "VALUES (CAST(:id AS uuid), 'coverage_dead', '{}', 'dead', 1, 'deterministic probe')"
             ),
-            {"id": str(uuid7())},
+            {"id": dead_job_id},
         )
         expected_teams = int(
             session.execute(
@@ -826,6 +891,14 @@ def test_live_ops_reports_persisted_counts_stage_order_and_real_health(client):
     assert live["submission_counts"] == {"received": 1}
     assert live["job_queue"]["dead_letters"] == 1
     assert live["job_queue"]["oldest_queued_age_s"] >= 0
+    # The dead-letter list must expose the job id an operator needs for the
+    # requeue endpoint, with the kind and last error for triage.
+    assert len(live["job_queue"]["dead_letter_jobs"]) == 1
+    dead_entry = live["job_queue"]["dead_letter_jobs"][0]
+    assert dead_entry["id"] == dead_job_id
+    assert dead_entry["kind"] == "coverage_dead"
+    assert dead_entry["last_error"] == "deterministic probe"
+    assert dead_entry["updated_at"]
     assert live["review_backlog"] == 1
     assert live["health"]["database_app"] == "up"
     assert live["health"]["database_gt"] == "up"

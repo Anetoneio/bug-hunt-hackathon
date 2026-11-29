@@ -11,7 +11,7 @@ Status: draft expansion specification, created 2026-11-29. All durations, sizes 
 calibration targets in this document are design targets and are UNVERIFIED until a
 timed playtest is run.
 
-# Papyrus Challenge App Expansion Specification (Fall Back)
+# Marina Challenge App Expansion Specification (Fall Back)
 
 RESTRICTED: organizer material. This document describes where defects will be
 planted and what the correct answers are. It is not shipped to participants,
@@ -51,7 +51,7 @@ Outside judges, none of which are the author's own opinion:
 
 ### 1.1 In scope
 
-Only the papyrus challenge application (Option A, Node and Express with the
+Only the marina challenge application (Option A, Node and Express with the
 built-in `node:sqlite` driver), its participant-facing test cases and hints,
 its side quest pack, and the seed and configuration changes needed to ingest
 the larger content set.
@@ -138,15 +138,18 @@ shared challenge version.
 ### 2.1 Two-tree build model
 
 ```text
-papyrus-reference/            clean, complete, no planted defects, fully tested
-challenge-app/                generated participant tree, defects injected
+challenge-app/                clean, complete, no planted defects, fully tested
+challenge-app-injected/       generated participant tree, defects injected
 organizer/
   gt-manifest.json            restricted: codes, level, points, aliases, anchors
   injection-manifest.json     restricted: ordered patches applied to reference
   answer-key.md               restricted: reproduction, root cause, fix guidance
-  sidequest-flags.json        restricted: HMAC hashes of side quest flags
+  sidequest-plaintext.json    restricted: side quest flag plaintext for hashing
+  sidequest-pack/             participant download, not part of the file tree
+  hidden_tests/               restricted: offline checks used by the builder
 scripts/
-  build_papyrus_challenge.py  reference -> challenge-app, lint, anchors, manifest
+  challenge_content.py        defect authoring source (restricted)
+  build_marina_challenge.py  reference -> injected tree, lint, anchors, manifest
 ```
 
 The build is deterministic and repeatable. Organizers plant bugs later by
@@ -246,15 +249,15 @@ Each entry describes one award unit. The reference code stays untouched.
 
 ### 3.2 Builder steps
 
-1. Copy `papyrus-reference/` to `challenge-app/`.
+1. Copy `challenge-app/` to `challenge-app-injected/`.
 2. Apply patches in manifest order, failing loudly if any `find` text is
    missing or ambiguous.
 3. Run the leakage lint over the whole participant tree.
 4. Resolve each anchor pattern to a line range, store the matched three-line
    window hash, and write `organizer/gt-manifest.json`.
-5. Write `challenge-app/PARTICIPANT_FILES.json` from the actual tree. The seed
-   reads this file instead of a hardcoded list, and the answer key can never
-   be included because it lives outside the tree.
+5. Write `challenge-app-injected/PARTICIPANT_FILES.json` from the injected
+   tree. The clean `challenge-app/` keeps its own manifest for seeding, and
+   the answer key can never be included because it lives outside the tree.
 6. Generate the Level 1 test case runner and the hint sheet from the same
    manifest so ticket identifiers stay consistent.
 7. Print a diff summary for the two-reviewer audit.
@@ -588,8 +591,8 @@ before the event, using the same anchors.
 6. Land the level-scoped candidate filter from section 1.4 before seeding the
    expanded catalog.
 7. Update `docs/CHALLENGE_DESIGN_AND_GROUND_TRUTH.md` and
-   `challenge-app/ORGANIZER_ANSWER_KEY.md` from the generated manifest so the
-   documents cannot drift from the seeded truth.
+   `organizer/answer-key.md` from the generated manifest so the documents
+   cannot drift from the seeded truth.
 
 ## 9. Calibration and outside judges
 
@@ -639,7 +642,7 @@ hidden tests or by leaking hints is a failure.
 | Milestone | Deliverable | Exit gate |
 | --- | --- | --- |
 | M0 | Owner decisions in section 11 recorded | Scope and AI rules signed off |
-| M1 | Clean `papyrus-reference/` with tests and docs | Section 2.4 gate green |
+| M1 | Clean `challenge-app/` with tests and docs | Section 2.4 gate green |
 | M2 | Builder, injection and GT manifests, leakage lint | Deterministic rebuild, clean diff |
 | M3 | Level 1 TCs and hints, Level 2 breadcrumbs and hidden tests, side quest pack | Every unit reproducible offline |
 | M4 | Seed, level-scoped candidates, stage config, instructions | Seeded DB matches generated manifest |

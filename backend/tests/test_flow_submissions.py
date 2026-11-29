@@ -15,6 +15,7 @@ from flow_helpers import (
     gt_bug_locations,
     gt_bug_report,
     gt_level_points,
+    gt_manifest,
     lock_repo,
     open_level_window,
     submit_empty,
@@ -51,7 +52,71 @@ def test_seeded_anchor_resolves_in_the_served_tree(client):
     assert served.status_code == 200, served.text
     lines = served.json()["content"].splitlines()
     window = "\n".join(lines[loc["line_start"] - 1 : loc["line_end"]])
-    assert "sessionTtlSeconds: 604," in window
+    # challenge-app now serves the clean Marina source; the injected defect
+    # variant is generated separately by scripts/build_marina_challenge.py.
+    assert "sessionTtlSeconds: 604800," in window
+
+
+def _level2_only_bug() -> tuple[dict, dict]:
+    """Pick a Level 2 award unit whose primary anchor is not shared with Level 1.
+    The test must follow the generated manifest, not a hard-coded bug code."""
+    bugs = gt_manifest()["bugs"]
+    level1_files = {loc["file_path"] for bug in bugs if bug["level"] == 1 for loc in bug["locations"]}
+    for bug in bugs:
+        if bug["level"] != 2:
+            continue
+        primary = next((loc for loc in bug["locations"] if loc.get("is_primary")), bug["locations"][0])
+        if primary["file_path"] not in level1_files:
+            return bug, primary
+    raise AssertionError("no Level 2 award unit has an anchor outside Level 1")
+
+
+def test_l1_report_cannot_win_a_level2_award(client):
+    """Ground truth is level-scoped (expansion spec 1.4). A Level 1 report that
+    points at a Level 2 anchor with perfect aliases must not claim that unit."""
+    go_live(client)
+    pcs = {e: flow_client(client, e) for e in TEAM1}
+    lock_repo(pcs[TEAM1[0]]).raise_for_status()
+    p1 = pcs[TEAM1[0]]
+    enter_workspace(p1, 1).raise_for_status()
+
+    bug, loc = _level2_only_bug()
+    code = bug["code"]
+    aliases = ", ".join(keyword for keyword, _ in bug["aliases"])
+    report = {
+        "title": bug["title"],
+        "category": bug["category"],
+        "description": f"{bug['explanation']} Matching concepts: {aliases}.",
+        "evidence": "Reproduced against the served tree.",
+        "locations": [
+            {
+                "file_path": loc["file_path"],
+                "line_start": loc["line_start"],
+                "line_end": loc["line_end"],
+            }
+        ],
+    }
+    r = submit_flags(p1, 1, [report])
+    assert r.status_code == 202, r.text
+    worker_drain()
+
+    from app.db import app_session
+    from sqlalchemy import text
+
+    with app_session() as s:
+        assert (
+            s.execute(text("SELECT 1 FROM app.award_claims WHERE award_unit_id = :code"), {"code": code}).first()
+            is None
+        )
+        outcome = s.execute(
+            text(
+                "SELECT outcome FROM app.submission_flag_results f "
+                "JOIN app.submissions s ON s.id = f.submission_id "
+                "WHERE s.kind = 'level_report' AND f.matched_bug_code = :code"
+            ),
+            {"code": code},
+        ).first()
+        assert outcome is None
 
 
 def test_l2_multilocation_flag_matches_cross_file_bug(client):
@@ -88,10 +153,13 @@ def test_l2_multilocation_flag_matches_cross_file_bug(client):
         ).scalar_one()
         assert float(total) > 0
 
-    # the team score endpoint reflects the awarded level
+    # Internal ledger truth is not participant-visible before explicit release.
     score = p1.get("/v1/team/score").json()
-    assert score["total"] > 0
-    assert any(lvl["level_no"] == 2 for lvl in score["levels"])
+    assert score["total"] == 0
+    level_two = next(lvl for lvl in score["levels"] if lvl["level_no"] == 2)
+    assert level_two["evaluation_status"] == "not_released"
+    assert level_two["components"] == {}
+    assert level_two["score"] == 0.0
 
 
 def test_team_points_show_completed_level_score_and_cumulative_points(client):
@@ -107,19 +175,23 @@ def test_team_points_show_completed_level_score_and_cumulative_points(client):
     assert initial["points"] == 0
     assert initial["total"] == 0
     assert len(initial["levels"]) == 4
-    assert all(level["evaluation_status"] == "not_submitted" for level in initial["levels"])
+    assert all(level["evaluation_status"] == "not_released" for level in initial["levels"])
 
     lock_repo(pc).raise_for_status()
     enter_workspace(pc, 1).raise_for_status()
     submit_empty(pc, 1).raise_for_status()
 
     pending = pc.get("/v1/team/score").json()["levels"]
-    assert next(level for level in pending if level["level_no"] == 1)["evaluation_status"] == "evaluating"
+    pending_level = next(level for level in pending if level["level_no"] == 1)
+    assert pending_level["evaluation_status"] == "not_released"
+    assert pending_level["components"] == {}
+    assert pending_level["score"] == 0.0
 
     worker_drain()
     completed = pc.get("/v1/team/score").json()["levels"]
     level_one = next(level for level in completed if level["level_no"] == 1)
-    assert level_one["evaluation_status"] == "complete"
+    assert level_one["evaluation_status"] == "not_released"
+    assert level_one["components"] == {}
     assert level_one["score"] == 0
     assert level_one["max_points"] == gt_level_points(1)
 
@@ -155,6 +227,11 @@ def test_team_points_show_completed_level_score_and_cumulative_points(client):
                 points=points,
                 reason_code="TEST_POINTS",
             )
+        # Simulate the organizer's explicit publication after all ledger writes.
+        s.execute(
+            text("UPDATE app.stages SET status='released', results_published_at=now() WHERE id = CAST(:stage AS uuid)"),
+            {"stage": str(ids[3])},
+        )
 
     scored = pc.get("/v1/team/score").json()
     level_one = next(level for level in scored["levels"] if level["level_no"] == 1)
@@ -317,8 +394,19 @@ def test_l1_release_feedback_applies_default_code_review_and_penalty(client):
                 {"id": r.json()["submission_id"]},
             ).scalar_one()
         )
+        # This test exercises publication scoring after a terminal organizer/
+        # reviewer outcome. The real unresolved-review barrier is tested in
+        # test_results_release.py; do not let this fixture bypass that contract.
+        s.execute(
+            text("UPDATE app.submissions SET status = 'decided' WHERE id = CAST(:id AS uuid)"),
+            {"id": r.json()["submission_id"]},
+        )
+        s.execute(
+            text("UPDATE app.review_items SET status = 'decided' WHERE submission_id = CAST(:id AS uuid)"),
+            {"id": r.json()["submission_id"]},
+        )
     # Feedback stays hidden while the stage is not yet released (INT-01).
-    release_feedback({"stage_id": stage_id})
+    release_feedback({"stage_id": stage_id, "publish": False})
     with app_session() as s:
         released = s.execute(
             text("SELECT feedback_released FROM app.submissions WHERE id = CAST(:id AS uuid)"),
@@ -332,8 +420,17 @@ def test_l1_release_feedback_applies_default_code_review_and_penalty(client):
             text("UPDATE app.stages SET status = 'released' WHERE id = CAST(:id AS uuid)"),
             {"id": stage_id},
         )
+        # The release barrier counts participants the auto-submit scanner
+        # still owes a submission for a level stage with a deadline. This
+        # test exercises publication scoring, so clear the deadline: a
+        # no-deadline level stage owes no auto-submit work. The auto-submit
+        # barrier arm is covered in test_release_barrier_and_late_mutations.
+        s.execute(
+            text("UPDATE app.stages SET ends_at = NULL WHERE id = CAST(:id AS uuid)"),
+            {"id": stage_id},
+        )
 
-    release_feedback({"stage_id": stage_id})
+    release_feedback({"stage_id": stage_id, "publish": True})
     with app_session() as s:
         released = s.execute(
             text("SELECT feedback_released FROM app.submissions WHERE id = CAST(:id AS uuid)"),
@@ -446,29 +543,3 @@ def test_negative_flag_rejections(client):
     )
     assert r5.status_code == 422
     assert r5.json()["error"]["code"] == "SUBMISSION_INVALID"
-
-
-def test_team_score_shows_calculating_while_level_is_evaluating(client):
-    """Owner decision: points read as 'calculating' while evaluation is running."""
-    go_live(client)
-    pc = flow_client(client, TEAM1[0])
-    lock_repo(pc).raise_for_status()
-    enter_workspace(pc, 1).raise_for_status()
-    submit_empty(pc, 1).raise_for_status()
-
-    pending = pc.get("/v1/team/score").json()
-    level_one = next(level for level in pending["levels"] if level["level_no"] == 1)
-    assert level_one["evaluation_status"] == "evaluating"
-    assert level_one["points_state"] == "calculating"
-    assert level_one["points"] is None
-    assert level_one["total"] is None
-    assert level_one["score"] is None
-    assert pending["points_state"] == "calculating"
-    assert pending["points"] is None
-    assert pending["total"] is None
-
-    worker_drain()
-    done = pc.get("/v1/team/score").json()
-    assert done["points_state"] == "ready"
-    assert done["points"] is not None
-    assert next(level for level in done["levels"] if level["level_no"] == 1)["points_state"] == "ready"

@@ -20,7 +20,7 @@ import uuid
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 
-from fastapi import APIRouter, Depends, File, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -31,7 +31,7 @@ from ..config import settings
 from ..db import app_session, gt_session, health_probe, uuid7
 from ..deps import Principal, require_organizer, step_up_verified
 from ..errors import ApiError
-from ..jobs import enqueue
+from ..jobs import enqueue, stage_release_blockers
 from ..scoring import add_ledger_entry
 
 router = APIRouter(tags=["admin"])
@@ -627,32 +627,97 @@ def control_stage(stage_id: str, body: dict, request: Request, p: Principal = De
 
 
 @router.post("/admin/stages/{stage_id}/release")
-def release_results(stage_id: str, body: dict, request: Request, p: Principal = Depends(require_organizer)):
-    """ENDED -> EVALUATING -> RELEASED: publishes verdicts and leaderboard (ADM-RS-04)."""
-    # F-C-15: validate the action BEFORE any operation; an unknown or misspelled
-    # action must fail cleanly and never write a bogus entry into the audit
-    # chain (previously unknown actions returned 200 ok).
+def release_results(stage_id: str, body: dict, request: Request, p: Principal = Depends(step_up_verified)):
+    """Evaluate submissions, then publish only after scoring and required review work is complete."""
     action = body.get("action")
     reason = body.get("reason", "results release")
     if action not in ("evaluate", "release"):
         raise ApiError("VALIDATION_ERROR", details={"action": "action must be 'evaluate' or 'release'."})
+
+    result = {"ok": True}
     with app_session() as s:
-        st = s.execute(
-            text("SELECT status FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"), {"s": stage_id}
-        ).first()
+        st = (
+            s.execute(
+                text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
+                {"s": stage_id},
+            )
+            .mappings()
+            .first()
+        )
         if st is None:
             raise ApiError("NOT_FOUND")
-        if action == "evaluate" and st[0] != "ended":
-            raise ApiError("VALIDATION_ERROR", details={"transition": "Stage must be ended first."})
-        if action == "release" and st[0] not in ("ended", "evaluating"):
-            raise ApiError("VALIDATION_ERROR", details={"transition": f"Cannot release from {st[0]}."})
+
         if action == "evaluate":
-            s.execute(text("UPDATE app.stages SET status='evaluating' WHERE id = CAST(:s AS uuid)"), {"s": stage_id})
-            enqueue(s, "release_feedback", {"stage_id": stage_id})
+            if st["status"] == "ended":
+                s.execute(
+                    text("UPDATE app.stages SET status='evaluating' WHERE id = CAST(:s AS uuid)"),
+                    {"s": stage_id},
+                )
+            elif st["status"] != "evaluating":
+                raise ApiError(
+                    "VALIDATION_ERROR",
+                    details={"transition": f"Cannot evaluate from {st['status']}."},
+                )
+            # Per-submission jobs were enqueued on acceptance. Evaluation
+            # must not run the release defaults, penalties, or visibility changes.
+            result["evaluating"] = True
+
         elif action == "release":
-            s.execute(text("UPDATE app.stages SET status='released' WHERE id = CAST(:s AS uuid)"), {"s": stage_id})
-            enqueue(s, "release_feedback", {"stage_id": stage_id})
-            enqueue(s, "refresh_leaderboard", {"stage_id": stage_id, "visibility": "public"})
+            if st["results_published_at"] is not None:
+                result["already_published"] = True
+                # Event-day recovery: if the publication transaction committed
+                # but its public snapshot job died, participants would see
+                # "No results published yet" forever. Re-arm the refresh.
+                fresh_snapshot = s.execute(
+                    text(
+                        "SELECT 1 FROM app.leaderboard_snapshots WHERE stage_id = CAST(:s AS uuid) "
+                        "AND visibility = 'public' AND created_at >= CAST(:p AS timestamptz) LIMIT 1"
+                    ),
+                    {"s": stage_id, "p": st["results_published_at"]},
+                ).first()
+                refresh_pending = s.execute(
+                    text(
+                        "SELECT 1 FROM app.jobs WHERE kind = 'refresh_leaderboard' "
+                        "AND payload ->> 'stage_id' = :s AND status IN ('queued', 'running') LIMIT 1"
+                    ),
+                    {"s": stage_id},
+                ).first()
+                if fresh_snapshot is None and refresh_pending is None:
+                    enqueue(s, "refresh_leaderboard", {"stage_id": stage_id, "visibility": "public"})
+                    result["snapshot_refresh_queued"] = True
+            else:
+                if st["status"] not in ("ended", "evaluating", "released", "final"):
+                    raise ApiError(
+                        "VALIDATION_ERROR",
+                        details={"transition": f"Cannot release from {st['status']}."},
+                    )
+                blockers = stage_release_blockers(s, stage_id)
+                if any(blockers.values()):
+                    raise ApiError(
+                        "VALIDATION_ERROR",
+                        message="Results cannot be released while scoring or required review work remains.",
+                        details={"release_blocked": blockers},
+                    )
+
+                pending_publish = s.execute(
+                    text(
+                        "SELECT 1 FROM app.jobs WHERE kind = 'release_feedback' "
+                        "AND payload ->> 'stage_id' = :s AND payload ->> 'publish' = 'true' "
+                        "AND status IN ('queued', 'running') LIMIT 1"
+                    ),
+                    {"s": stage_id},
+                ).first()
+                if st["status"] not in ("released", "final"):
+                    s.execute(
+                        text("UPDATE app.stages SET status='released' WHERE id = CAST(:s AS uuid)"),
+                        {"s": stage_id},
+                    )
+                if pending_publish is not None:
+                    result["release_pending"] = True
+                else:
+                    enqueue(s, "release_feedback", {"stage_id": stage_id, "publish": True})
+                    result["release_pending"] = True
+
         audit_write(
             s,
             actor_id=p.id,
@@ -661,9 +726,52 @@ def release_results(stage_id: str, body: dict, request: Request, p: Principal = 
             entity_type="stage",
             entity_id=stage_id,
             request_id=request.state.request_id,
-            details={"reason": reason},
+            details={"reason": reason, **{k: v for k, v in result.items() if k != "ok"}},
         )
-    return {"ok": True}
+    return result
+
+
+@router.post("/admin/jobs/{job_id}/requeue")
+def requeue_dead_job(job_id: str, request: Request, p: Principal = Depends(step_up_verified)):
+    """Requeue one dead-lettered job (runbook: result-publication recovery).
+
+    The release barrier counts dead jobs as unfinished work by design. This
+    is the supported recovery action so an operator never edits app.jobs by
+    hand during an event. Handlers stay idempotent under redelivery.
+    """
+    if not _is_uuid(job_id):
+        raise ApiError("VALIDATION_ERROR", details={"job_id": "Provide a job id."})
+    with app_session() as s:
+        row = (
+            s.execute(
+                text("SELECT id, kind, status, attempts FROM app.jobs WHERE id = CAST(:j AS uuid) FOR UPDATE"),
+                {"j": job_id},
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            raise ApiError("NOT_FOUND", details={"job_id": "No such job."})
+        if row["status"] != "dead":
+            raise ApiError("VALIDATION_ERROR", details={"job_id": f"Job is {row['status']}, not dead."})
+        s.execute(
+            text(
+                "UPDATE app.jobs SET status='queued', attempts=0, run_after=now(), lease_until=NULL, "
+                "last_error=NULL, updated_at=now() WHERE id = CAST(:j AS uuid)"
+            ),
+            {"j": job_id},
+        )
+        audit_write(
+            s,
+            actor_id=p.id,
+            actor_role=p.role,
+            action="job.requeued",
+            entity_type="job",
+            entity_id=job_id,
+            request_id=request.state.request_id,
+            details={"kind": row["kind"], "previous_attempts": int(row["attempts"])},
+        )
+    return {"ok": True, "kind": row["kind"]}
 
 
 # --- teams and admin-managed participants -------------------------------------
@@ -1070,7 +1178,14 @@ def admin_reset_user_password(
 
 
 @router.get("/admin/events/{event_id}/participants")
-def list_participants(event_id: str, p: Principal = Depends(require_organizer)):
+def list_participants(
+    event_id: str,
+    search: str | None = Query(default=None, max_length=160),
+    team_id: str | None = Query(default=None),
+    limit: int = Query(default=500, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    p: Principal = Depends(require_organizer),
+):
     with app_session() as s:
         if (
             s.execute(
@@ -1080,6 +1195,38 @@ def list_participants(event_id: str, p: Principal = Depends(require_organizer)):
             is None
         ):
             raise ApiError("NOT_FOUND")
+        search_term = search.strip() if search is not None else None
+        if search is not None and not search_term:
+            raise ApiError("VALIDATION_ERROR", details={"search": "Search must not be blank."})
+        if search_term is not None and any(ord(char) < 32 for char in search_term):
+            raise ApiError("VALIDATION_ERROR", details={"search": "Search contains an invalid control character."})
+        if team_id is not None:
+            try:
+                team_id = str(uuid.UUID(team_id))
+            except ValueError:
+                raise ApiError("VALIDATION_ERROR", details={"team_id": "Must be a valid UUID."}) from None
+        escaped_search = (
+            search_term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") if search_term else None
+        )
+        params: dict[str, object] = {
+            "e": event_id,
+            "search": f"%{escaped_search}%" if escaped_search else None,
+            "team": team_id,
+            "limit": limit,
+            "offset": offset,
+        }
+        total = s.execute(
+            text(
+                "SELECT count(DISTINCT u.id) "
+                "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
+                "JOIN app.users u ON u.id = tm.user_id WHERE "
+                "t.event_id = CAST(:e AS uuid) AND u.role = 'participant' "
+                "AND (CAST(:search AS text) IS NULL OR u.name ILIKE :search ESCAPE '\\' "
+                "OR u.email ILIKE :search ESCAPE '\\') "
+                "AND (CAST(:team AS uuid) IS NULL OR t.id = CAST(:team AS uuid))"
+            ),
+            params,
+        ).scalar_one()
         rows = (
             s.execute(
                 text(
@@ -1087,15 +1234,19 @@ def list_participants(event_id: str, p: Principal = Depends(require_organizer)):
                     "(u.password_hash IS NOT NULL) AS password_set, u.created_at "
                     "FROM app.team_members tm JOIN app.teams t ON t.id = tm.team_id "
                     "JOIN app.users u ON u.id = tm.user_id "
-                    "WHERE t.event_id = CAST(:e AS uuid) AND u.role = 'participant' "
-                    "ORDER BY u.email LIMIT 500"
+                    "WHERE "
+                    "t.event_id = CAST(:e AS uuid) AND u.role = 'participant' "
+                    "AND (CAST(:search AS text) IS NULL OR u.name ILIKE :search ESCAPE '\\' "
+                    "OR u.email ILIKE :search ESCAPE '\\') "
+                    "AND (CAST(:team AS uuid) IS NULL OR t.id = CAST(:team AS uuid)) "
+                    "ORDER BY lower(u.email), u.id LIMIT :limit OFFSET :offset"
                 ),
-                {"e": event_id},
+                params,
             )
             .mappings()
             .all()
         )
-    return {"participants": [dict(r) for r in rows]}
+    return {"participants": [dict(r) for r in rows], "total": int(total), "limit": limit, "offset": offset}
 
 
 # --- challenges ----------------------------------------------------------------
@@ -1704,6 +1855,30 @@ def record_test_results(challenge_id: str, body: dict, request: Request, p: Prin
             )
         if sub["team_id"] is None:
             raise ApiError("VALIDATION_ERROR", details={"submission_id": "Submission has no team to score."})
+
+        stage_state = (
+            s.execute(
+                text("SELECT status, results_published_at FROM app.stages WHERE id = CAST(:s AS uuid) FOR UPDATE"),
+                {"s": str(sub["stage_id"])},
+            )
+            .mappings()
+            .first()
+        )
+        if stage_state is None:
+            raise ApiError("NOT_FOUND")
+        # Publication marker gate: an unpublished legacy released stage can
+        # still receive test results so its release blockers can clear.
+        if stage_state["results_published_at"] is not None:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"tests": "Functional-test results cannot be added after publication."},
+            )
+        if stage_state["status"] not in ("active", "paused", "ended", "evaluating", "released", "final"):
+            raise ApiError(
+                "VALIDATION_ERROR",
+                details={"tests": "Functional-test results can be recorded only during or after an active stage."},
+            )
+
         enqueue(
             s,
             "apply_test_results",
@@ -1835,10 +2010,21 @@ def live_ops(event_id: str, p: Principal = Depends(require_organizer)):
             ),
         ).scalar_one()
         dead = s.execute(text("SELECT count(*) FROM app.jobs WHERE status='dead'")).scalar_one()
+        dead_jobs = (
+            s.execute(
+                text(
+                    "SELECT id, kind, last_error, updated_at FROM app.jobs WHERE status='dead' "
+                    "ORDER BY updated_at DESC LIMIT 10"
+                )
+            )
+            .mappings()
+            .all()
+        )
         stages = (
             s.execute(
                 text(
-                    "SELECT id, name, kind, ordinal, status, starts_at, ends_at, config FROM app.stages WHERE event_id = CAST(:e AS uuid) "
+                    "SELECT id, name, kind, ordinal, status, starts_at, ends_at, config, results_published_at "
+                    "FROM app.stages WHERE event_id = CAST(:e AS uuid) "
                     "ORDER BY (kind = 'level') ASC, ordinal ASC"
                 ),
                 {"e": event_id},
@@ -1854,7 +2040,13 @@ def live_ops(event_id: str, p: Principal = Depends(require_organizer)):
             participants
         ),  # participants with accounts; live presence needs polling stats
         "submission_counts": {r[0]: int(r[1]) for r in counts},
-        "job_queue": {"oldest_queued_age_s": int(queue_age), "dead_letters": int(dead)},
+        "job_queue": {
+            "oldest_queued_age_s": int(queue_age),
+            "dead_letters": int(dead),
+            # The requeue endpoint needs a job id; surface the most recent
+            # dead jobs so an operator never needs a DB shell during an event.
+            "dead_letter_jobs": [dict(r) for r in dead_jobs],
+        },
         "review_backlog": int(rev_backlog),
         "stages": [dict(r) for r in stages],
         "health": probes,
@@ -2098,6 +2290,34 @@ def list_disputes(
     return {"disputes": [dict(r) for r in rows], "total": int(total), "limit": limit, "offset": offset}
 
 
+def _refresh_public_snapshot_if_published(s, stage_id: str) -> bool:
+    """Queue a public leaderboard refresh after a post-publication ledger change.
+
+    Dispute adjustments and manual corrections legitimately append ledger rows
+    after the publication marker; without a fresh public snapshot the closing
+    standings would silently diverge from the corrected ledger. Deduplicated
+    against an already queued or running public refresh.
+    """
+    published = s.execute(
+        text("SELECT results_published_at FROM app.stages WHERE id = CAST(:s AS uuid)"),
+        {"s": stage_id},
+    ).first()
+    if published is None or published[0] is None:
+        return False
+    pending = s.execute(
+        text(
+            "SELECT 1 FROM app.jobs WHERE kind = 'refresh_leaderboard' "
+            "AND payload ->> 'stage_id' = :s AND payload ->> 'visibility' = 'public' "
+            "AND status IN ('queued', 'running') LIMIT 1"
+        ),
+        {"s": stage_id},
+    ).first()
+    if pending is not None:
+        return False
+    enqueue(s, "refresh_leaderboard", {"stage_id": stage_id, "visibility": "public"})
+    return True
+
+
 @router.post("/admin/disputes/{dispute_id}/resolve")
 def resolve_dispute(dispute_id: str, body: dict, request: Request, p: Principal = Depends(require_organizer)):
     outcome = body.get("outcome")  # upheld | rejected
@@ -2135,6 +2355,7 @@ def resolve_dispute(dispute_id: str, body: dict, request: Request, p: Principal 
             ),
             {"o": outcome, "r": resolution, "u": p.id, "id": dispute_id},
         )
+        refresh_queued = False
         if outcome == "upheld" and adjust_points:
             # rescoring via ledger adjustment (DAT-05): reversal + new entry
             stage_id = str(d["stage_id"])
@@ -2159,6 +2380,7 @@ def resolve_dispute(dispute_id: str, body: dict, request: Request, p: Principal 
                 actor_id=p.id,
                 note=f"Dispute {dispute_id[:8]} upheld: {resolution[:200]}",
             )
+            refresh_queued = _refresh_public_snapshot_if_published(s, stage_id)
         audit_write(
             s,
             actor_id=p.id,
@@ -2167,9 +2389,9 @@ def resolve_dispute(dispute_id: str, body: dict, request: Request, p: Principal 
             entity_type="dispute",
             entity_id=dispute_id,
             request_id=request.state.request_id,
-            details={"outcome": outcome},
+            details={"outcome": outcome, **({"snapshot_refresh_queued": True} if refresh_queued else {})},
         )
-    return {"ok": True}
+    return {"ok": True, **({"snapshot_refresh_queued": True} if refresh_queued else {})}
 
 
 @router.post("/admin/adjustments")
@@ -2218,6 +2440,7 @@ def manual_adjustment(body: dict, request: Request, p: Principal = Depends(admin
             actor_id=p.id,
             note=reason,
         )
+        refresh_queued = _refresh_public_snapshot_if_published(s, stage_id)
         audit_write(
             s,
             actor_id=p.id,
@@ -2226,10 +2449,14 @@ def manual_adjustment(body: dict, request: Request, p: Principal = Depends(admin
             entity_type="team",
             entity_id=team_id,
             request_id=request.state.request_id,
-            details={"points": float(points), "reason": reason},
+            details={
+                "points": float(points),
+                "reason": reason,
+                **({"snapshot_refresh_queued": True} if refresh_queued else {}),
+            },
             event_scope="scoring",
         )
-    return {"ok": True}
+    return {"ok": True, **({"snapshot_refresh_queued": True} if refresh_queued else {})}
 
 
 @router.get("/admin/system/health")
