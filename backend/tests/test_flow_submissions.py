@@ -543,3 +543,74 @@ def test_negative_flag_rejections(client):
     )
     assert r5.status_code == 422
     assert r5.json()["error"]["code"] == "SUBMISSION_INVALID"
+
+
+def test_team_score_calculating_states(client):
+    """Owner decision: points read as calculating only while publication is in flight.
+
+    A legacy released stage (no publication marker, no release job) stays hidden.
+    """
+    from app.db import app_session
+    from app.jobs import enqueue
+    from sqlalchemy import text
+
+    go_live(client)
+    pc = flow_client(client, TEAM1[0])
+
+    with app_session() as s:
+        stage_id = str(
+            s.execute(
+                text(
+                    "SELECT st.id FROM app.stages st "
+                    "JOIN app.teams t ON t.event_id = st.event_id "
+                    "JOIN app.team_members tm ON tm.team_id = t.id "
+                    "JOIN app.users u ON u.id = tm.user_id "
+                    "WHERE u.email = :email AND st.kind = 'level' AND st.ordinal = 1"
+                ),
+                {"email": TEAM1[0]},
+            ).scalar_one()
+        )
+
+    def level_one():
+        body = pc.get("/v1/team/score").json()
+        return body, next(lvl for lvl in body["levels"] if lvl["level_no"] == 1)
+
+    def set_stage(published: bool):
+        with app_session() as s:
+            s.execute(
+                text(
+                    "UPDATE app.stages SET status = 'released', "
+                    "results_published_at = CASE WHEN :pub THEN now() ELSE NULL END "
+                    "WHERE id = CAST(:stage AS uuid)"
+                ),
+                {"pub": published, "stage": stage_id},
+            )
+
+    # (a) legacy released state: no marker and no release job stays hidden
+    set_stage(published=False)
+    body, level = level_one()
+    assert level["points_state"] == "not_released"
+    assert level["evaluation_status"] == "not_released"
+    assert level["score"] == 0.0
+    assert body["points_state"] == "ready"
+    assert body["points"] == 0.0
+
+    # (b) a queued release job for the stage means results are being calculated
+    with app_session() as s:
+        enqueue(s, "release_feedback", {"stage_id": stage_id, "publish": True})
+    body, level = level_one()
+    assert level["points_state"] == "calculating"
+    assert level["points"] is None
+    assert level["total"] is None
+    assert level["score"] is None
+    assert body["points_state"] == "calculating"
+    assert body["points"] is None
+    assert body["total"] is None
+
+    # (c) once published the number shows, even if the job row is still queued
+    set_stage(published=True)
+    body, level = level_one()
+    assert level["points_state"] == "ready"
+    assert level["points"] is not None
+    assert body["points_state"] == "ready"
+    assert body["points"] is not None
