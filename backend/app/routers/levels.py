@@ -698,7 +698,7 @@ def team_score(p: Principal = Depends(get_principal)):
     rows_feedback = (
         s.execute(
             text(
-                "SELECT DISTINCT j.payload->>'stage_id' FROM app.jobs j "
+                "SELECT DISTINCT j.payload->>'stage_id' AS stage_id FROM app.jobs j "
                 "WHERE j.kind = 'release_feedback' AND j.status IN ('queued', 'running')"
             ),
         )
@@ -723,7 +723,7 @@ def team_score(p: Principal = Depends(get_principal)):
         # points_state: "ready" if published, "calculating" if NOT published AND (stage evaluating OR release_feedback job queued/running), "not_released" otherwise
         if published:
             points_state = "ready"
-        elif stage["status"] == "evaluating" or stage["id"] in queued_running_release_feedback:
+        elif stage["status"] == "evaluating" or str(stage["id"]) in queued_running_release_feedback:
             points_state = "calculating"
         else:
             points_state = "not_released"
